@@ -26,7 +26,7 @@ import textwrap
 import threading
 import warnings
 from bisect import bisect_right
-from collections.abc import Mapping, Set as AbstractSet
+from collections.abc import Iterator, Mapping, Set as AbstractSet
 from concurrent.futures import TimeoutError as FuturesTimeoutError, wait as futures_wait
 from copy import copy
 from ctypes import c_void_p, CDLL, cdll
@@ -127,8 +127,10 @@ from torch._inductor.utils import (
     strict_constraint_symbols,
     XPU_KERNEL_FORMAT,
 )
+from torch._library.cache_identity import op_cache_identity
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_opaque_symbolic_type
+from torch._library.utils import BUILTIN_NAMESPACES
 from torch._logging import trace_structured
 from torch._subclasses.fake_tensor import (
     extract_tensor_metadata,
@@ -760,6 +762,20 @@ def _get_stable_obj_key(obj: object) -> str | None:
     return None
 
 
+class _TensorMetadataRef:
+    """Wrap a tensor so cache picklers hash only its metadata, never its data."""
+
+    __slots__ = ("tensor",)
+
+    def __init__(self, tensor: Tensor) -> None:
+        self.tensor = tensor
+
+    def __repr__(self) -> str:
+        t = type(self.tensor)
+        meta = extract_tensor_metadata_for_cache_key(self.tensor)
+        return f"_TensorMetadataRef({t.__module__}.{t.__qualname__}, {meta})"
+
+
 class FxGraphCachePickler(pickle.Pickler):
     """
     Custom pickler to customize the pickling of some objects (Tensors), only for the
@@ -798,6 +814,7 @@ class FxGraphCachePickler(pickle.Pickler):
                 FakeTensor: functools.partial(self._reduce_tensor),
                 torch.Tensor: functools.partial(self._reduce_tensor),
                 torch.nn.parameter.Parameter: functools.partial(self._reduce_tensor),
+                _TensorMetadataRef: functools.partial(self._reduce_tensor_metadata_ref),
                 torch.SymInt: functools.partial(self._reduce_symint),
                 torch.SymBool: functools.partial(self._reduce_symbool),
                 torch.fx.experimental._backward_state.BackwardState: functools.partial(
@@ -876,6 +893,15 @@ class FxGraphCachePickler(pickle.Pickler):
                 metadata, device=torch.device(metadata.device.type, 0)
             )
         return (_ident, (metadata,))
+
+    def _reduce_tensor_metadata_ref(
+        self, ref: _TensorMetadataRef
+    ) -> tuple[Callable[..., Any], tuple[Any, ...]]:
+        """Reduce a tensor to metadata only, applying device_id_agnostic."""
+        tensor = ref.tensor
+        _, (metadata,) = self._reduce_fake_tensor(tensor)
+        t = type(tensor)
+        return (_ident, ((f"{t.__module__}.{t.__qualname__}", metadata),))
 
     def _reduce_tensor(
         self, t: Tensor
@@ -1430,6 +1456,65 @@ def _collect_nested_region_inductor_config_patches_for_hash(
     )
 
 
+def _collect_referenced_ops(
+    value: Any,
+    ops: list[torch._ops.OpOverload],
+    modules: list[torch.fx.GraphModule],
+    packet_overloads: dict[int, tuple[torch._ops.OpOverload, ...]],
+) -> None:
+    if isinstance(value, torch._ops.OpOverload):
+        ops.append(value)
+    elif isinstance(value, torch._ops.OpOverloadPacket):
+        overloads = packet_overloads.get(id(value))
+        if overloads is None:
+            overloads = tuple(value.op_overloads())
+            packet_overloads[id(value)] = overloads
+        ops.extend(overloads)
+    elif isinstance(value, torch.fx.GraphModule):
+        modules.append(value)
+    elif isinstance(value, (list, tuple, AbstractSet)):
+        for item in value:
+            _collect_referenced_ops(item, ops, modules, packet_overloads)
+    elif isinstance(value, dict):
+        for item in itertools.chain(value.keys(), value.values()):
+            _collect_referenced_ops(item, ops, modules, packet_overloads)
+
+
+def _iter_referenced_op_nodes(
+    gm: torch.fx.GraphModule,
+) -> Iterator[tuple[torch.fx.Node, list[torch._ops.OpOverload]]]:
+    """Yield each call node with every operator it references.
+
+    A `call_function` node targets an operator, or a higher-order operator that
+    carries one in its arguments (`auto_functionalized(op, ...)`). A packet
+    target yields all of its overloads. Compiled graphs register the bodies of
+    `cond` / `while_loop` / `scan` / `invoke_subgraph` as submodules, which
+    `gm.modules()` yields; a body passed as a node argument is walked as well.
+    """
+    pending = [
+        module for module in gm.modules() if isinstance(module, torch.fx.GraphModule)
+    ]
+    seen: OrderedSet[int] = OrderedSet()
+    packet_overloads: dict[int, tuple[torch._ops.OpOverload, ...]] = {}
+    while pending:
+        module = pending.pop()
+        if id(module) in seen:
+            continue
+        seen.add(id(module))
+        for node in module.graph.nodes:
+            if node.op != "call_function":
+                continue
+            ops: list[torch._ops.OpOverload] = []
+            _collect_referenced_ops(node.target, ops, pending, packet_overloads)
+            if not isinstance(
+                node.target, (torch._ops.OpOverload, torch._ops.OpOverloadPacket)
+            ):
+                # Operator arguments cannot reference another operator.
+                _collect_referenced_ops(node.args, ops, pending, packet_overloads)
+                _collect_referenced_ops(node.kwargs, ops, pending, packet_overloads)
+            yield node, ops
+
+
 class FxGraphHashDetails:
     """
     Object to capture all the details for a compiled FX graph relevant to computing
@@ -1458,6 +1543,17 @@ class FxGraphHashDetails:
         torch.ops.aten.randint_like,
         torch.ops.aten.randn_like,
         torch.ops.aten.zeros_like,
+    )
+    OUTPUT_METADATA_LEAF_TYPES = (
+        torch.SymInt,
+        torch.SymBool,
+        int,
+        float,
+        bool,
+        str,
+        type(None),
+        torch.dtype,
+        torch.device,
     )
 
     @classmethod
@@ -1511,6 +1607,81 @@ class FxGraphHashDetails:
         return tuple(
             node.meta[key] for key in cls.TENSOR_METADATA_KEYS if key in node.meta
         )
+
+    @classmethod
+    def _hashable_output_metadata(cls, node: torch.fx.Node) -> tuple[Any, ...]:
+        """Leaves of a node's output metadata, with tensors reduced to metadata."""
+        leaves: list[Any] = []
+        for leaf in torch.utils._pytree.tree_leaves(cls._tensor_metadata(node)):
+            if type(leaf) is FakeTensor:
+                leaves.append(leaf)
+            elif isinstance(leaf, torch.Tensor):
+                leaves.append(_TensorMetadataRef(leaf))
+            elif isinstance(leaf, torch.device):
+                from torch.fx.experimental.proxy_tensor import (
+                    _coor_device_index_is_current,
+                )
+
+                leaves.append(
+                    torch.device(leaf.type)
+                    if _coor_device_index_is_current(leaf)
+                    else leaf
+                )
+            elif isinstance(leaf, cls.OUTPUT_METADATA_LEAF_TYPES):
+                leaves.append(leaf)
+            else:
+                t = type(leaf)
+                leaves.append(f"{t.__module__}.{t.__qualname__}")
+        return tuple(leaves)
+
+    @staticmethod
+    def _op_needs_output_metadata(op: object) -> bool:
+        if isinstance(op, torch._ops.OpOverloadPacket):
+            namespace = op._qualified_op_name.split("::", 1)[0]
+            if namespace not in BUILTIN_NAMESPACES:
+                return True
+            return any(
+                getattr(overload, "_defined_in_python", False)
+                for overload in op.op_overloads()
+            )
+        if isinstance(op, torch._ops.OpOverload):
+            return op.namespace not in BUILTIN_NAMESPACES or op._defined_in_python
+        return False
+
+    @classmethod
+    def _custom_op_output_metadata(
+        cls,
+        node: torch.fx.Node,
+        tags_cache: dict[int, tuple[Any, ...]],
+    ) -> tuple[str, tuple[Any, ...], tuple[Any, ...]] | None:
+        """(op name, op tags, output metadata) for a custom-op call node."""
+        if node.op != "call_function":
+            return None
+
+        ops: tuple[object, ...] = (node.target,)
+        if isinstance(node.target, torch._ops.HigherOrderOperator):
+            ops += tuple(node.args)
+
+        for op in ops:
+            if not cls._op_needs_output_metadata(op):
+                continue
+            tags = tags_cache.get(id(op))
+            if tags is None:
+                if isinstance(op, torch._ops.OpOverloadPacket):
+                    tags = tuple(
+                        (
+                            overload,
+                            tuple(
+                                sorted(tag.name for tag in getattr(op, overload).tags)
+                            ),
+                        )
+                        for overload in sorted(op.overloads())
+                    )
+                else:
+                    tags = tuple(sorted(tag.name for tag in op.tags))
+                tags_cache[id(op)] = tags
+            return str(op), tags, cls._hashable_output_metadata(node)
+        return None
 
     @classmethod
     def _factory_device_type(cls, node: torch.fx.Node) -> str | None:
@@ -1625,6 +1796,7 @@ class FxGraphHashDetails:
         example_inputs: Sequence[InputType],
         fx_kwargs: _CompileFxKwargs,
         inputs_to_check: Sequence[int],
+        strict_custom_op_identity: bool = False,
     ) -> None:
         self.gm = gm
         # Replace opaque references with hashable ordinals. What's important
@@ -1719,6 +1891,39 @@ class FxGraphHashDetails:
                             configs,
                         )
                     )
+
+        # GraphModule.__reduce__ serializes a graph as generated source plus an
+        # import block, so a referenced operator appears only by name. Collect
+        # declarative identity and #208819's tags/output metadata in one walk.
+        if gm is not None:
+            custom_op_identity: OrderedSet[tuple[tuple[str, str], ...]] = OrderedSet()
+            identity_memo: dict[str, tuple[tuple[str, str], ...] | None] = {}
+            custom_op_output_metadata: list[
+                tuple[str, tuple[Any, ...], tuple[Any, ...]]
+            ] = []
+            tags_cache: dict[int, tuple[Any, ...]] = {}
+            for node, ops in _iter_referenced_op_nodes(gm):
+                if config.custom_op_cache_identity:
+                    for op in ops:
+                        if op._name not in identity_memo:
+                            identity_memo[op._name] = op_cache_identity(
+                                op,
+                                strict=(
+                                    strict_custom_op_identity
+                                    and config.custom_op_cache_identity_strict
+                                ),
+                            )
+                        entry = identity_memo[op._name]
+                        if entry is not None:
+                            custom_op_identity.add(entry)
+                if (
+                    metadata := self._custom_op_output_metadata(node, tags_cache)
+                ) is not None:
+                    custom_op_output_metadata.append(metadata)
+            if custom_op_identity:
+                self.custom_op_identity = tuple(sorted(custom_op_identity))
+            if custom_op_output_metadata:
+                self.custom_op_output_metadata = custom_op_output_metadata
 
         # When cudagraph_kernel_annotations is on, the per-call-site nn.Module FQN
         # is baked into the generated wrapper. nn_module_stack lives in node.meta,

@@ -38,6 +38,7 @@ from torch._dynamo.utils import (
 from torch._functorch import config
 from torch._inductor.codecache import (
     _ident,
+    _TensorMetadataRef,
     add_ephemeral_timeout_increase_for_distributed,
     AOTAUTOGRAD_CACHE_PREFIX,
     BypassFxGraphCache,
@@ -717,14 +718,24 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
         example_inputs: Sequence[Any],
         fx_config: _CompileFxKwargs,
     ) -> None:
+        from torch._library.cache_identity import UnidentifiableRegistration
+
         try:
             # FXGraphCache has constraints on what can be pickled in its inductor
             # config. Check that the gm is cacheable by inductor first,
             # and if it raises an exception, also bypass on our end.
             FxGraphCache._check_can_cache(gm, example_inputs, fx_config)
-            super().__init__(gm, example_inputs, fx_config, [])
+            super().__init__(
+                gm,
+                example_inputs,
+                fx_config,
+                [],
+                strict_custom_op_identity=True,
+            )
         except BypassFxGraphCache as e:
             # Sometimes inductor configs are unpickleable and can fail
+            raise BypassAOTAutogradCache(str(e)) from e
+        except UnidentifiableRegistration as e:
             raise BypassAOTAutogradCache(str(e)) from e
 
 
@@ -851,6 +862,18 @@ class AOTAutogradCachePickler(FxGraphCachePickler):
                 extract_tensor_metadata_for_cache_key(obj)
             )
         return self._hash_pickled_value_for_cache(obj)
+
+    def _reduce_tensor_metadata_ref(
+        self, ref: _TensorMetadataRef
+    ) -> tuple[Callable[..., Any], tuple[Any, ...]]:
+        from torch.utils._python_dispatch import is_traceable_wrapper_subclass
+
+        tensor = ref.tensor
+        if hasattr(tensor, "_stable_hash_for_caching") or is_traceable_wrapper_subclass(
+            tensor
+        ):
+            return self._reduce_tensor_subclass(tensor)
+        return super()._reduce_tensor_metadata_ref(ref)
 
     def _reduce_tensor_subclass(
         self, tensor: torch.Tensor

@@ -11,6 +11,7 @@ from typing_extensions import deprecated, ParamSpec
 
 import torch
 import torch._library as _library
+from torch._library import cache_identity as _cache_identity
 from torch._library.custom_ops import (
     _cast,
     _maybe_get_opdef,
@@ -326,6 +327,8 @@ class Library:
             packet = getattr(ns, packet_name)
             torch._ops._refresh_packet(packet)
 
+        _cache_identity.record_alias_analysis(qualname, alias_analysis)
+
         self._op_defs.add(qualname)
         _defs.add(qualname)
         return result
@@ -607,6 +610,7 @@ class Library:
     def _destroy(self):
         # Runs _del_library now and only once, so a later GC of this object
         # can't evict the torch.ops entry or _defs name of an op since redefined.
+        # _del_library also drops this Library's alias-analysis declarations.
         self._finalizer()
         self.m = None
 
@@ -652,6 +656,7 @@ def _del_library(
     m,
     schema_to_signature_cache,
 ):
+    _cache_identity.forget(op_defs)
     for op_def in op_defs:
         name = op_def
         overload_name = ""
@@ -1334,6 +1339,7 @@ def register_autograd(
     *,
     setup_context: Callable | None = None,
     lib=None,
+    cache_identity: str | None = None,
 ) -> None:
     r"""Register a backward formula for this custom op.
 
@@ -1377,6 +1383,14 @@ def register_autograd(
     If you need different autograd behavior on different devices, then we
     recommend creating two different custom operators, one for each device
     that needs different behavior, and switching between them at runtime.
+
+    ``cache_identity`` identifies this formula to ``torch.compile``. Its caches
+    are keyed on this value in place of the formula, which is traced into the
+    backward graph after the AOTAutograd cache key is computed. Pass a value
+    that changes whenever the formula, or anything it calls, changes. Without
+    one, a change to the formula cannot be detected: compiled artifacts may be
+    reused across the change, or, when strict caching is enabled, graphs that
+    use the operator are not cached by AOTAutogradCache.
 
     Examples:
         >>> import torch
@@ -1429,9 +1443,12 @@ def register_autograd(
         >>> assert torch.allclose(grad_x, torch.full_like(x, 3.14))
 
     """
+    _cache_identity.validate_cache_identity(cache_identity)
     op = _resolve_op_for_registration(op, "register_autograd")
     if isinstance(op, CustomOpDef):
-        op.register_autograd(backward, setup_context=setup_context)
+        op.register_autograd(
+            backward, setup_context=setup_context, cache_identity=cache_identity
+        )
         return
 
     qualname = op
@@ -1456,10 +1473,14 @@ def register_autograd(
         )
 
     info = _library.autograd.Info(backward, setup_context)
-    autograd_kernel = _library.autograd.make_autograd_impl(op, info)
     namespace, opname = torch._library.utils.parse_namespace(qualname)
     use_lib = _library_for_registration(namespace, lib)
+    autograd_kernel = _library.autograd.make_autograd_impl(op, info)
     use_lib.impl(opname, autograd_kernel, "Autograd", with_keyset=True)
+    handle = _cache_identity.record_autograd(
+        op._name, backward, setup_context, cache_identity, use_lib
+    )
+    use_lib._registration_handles.append(handle)
 
 
 def register_torch_dispatch(

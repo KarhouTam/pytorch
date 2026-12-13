@@ -9,6 +9,7 @@ from typing import Any
 
 from torch.utils._exposed_in import exposed_in
 
+from . import cache_identity as _cache_identity
 from .custom_ops import custom_op, CustomOpDef
 from .infer_schema import infer_schema
 
@@ -302,6 +303,7 @@ def triton_op(
     *,
     mutates_args: str | Iterable[str],
     schema: str | None = None,
+    cache_identity: str | None = None,
 ) -> Callable:
     """Create a custom operator whose implementation is backed by 1+ triton kernels.
 
@@ -341,6 +343,12 @@ def triton_op(
             annotations. We recommend letting us infer a schema unless you
             have a specific reason not to.
             Example: "(Tensor x, int y) -> (Tensor, Tensor)".
+        cache_identity (str | None): an identifier for the traceable operator
+            body and everything it calls. torch.compile's AOTAutograd cache key
+            is computed before the body is traced, so pass a value that changes
+            whenever the body, its helpers or its Triton kernels change. Without
+            one, strict caching bypasses AOTAutogradCache for graphs that use
+            the operator.
 
     Example::
 
@@ -391,6 +399,7 @@ def triton_op(
         >>> assert torch.allclose(z, x + y)
 
     """
+    _cache_identity.validate_cache_identity(cache_identity)
 
     def dec(fn: Callable[..., object]) -> CustomOpDef:
         # Takes fn's __module__, so the op's module is the user's, not this one.
@@ -469,6 +478,14 @@ def triton_op(
         triton_kernels = get_inner_triton_kernels(fn)
         triton_ops_to_kernels[name] = triton_kernels
         result.register_torch_dispatch(FunctionalTensorMode, functional_decomp)
+        handle = _cache_identity.record_opaque_registration(
+            result._opoverload._name,
+            kind="triton_op",
+            identity=cache_identity,
+            owner=result,
+            source=(fn,),
+        )
+        result._lib._registration_handles.append(handle)
         return result
 
     if fn is None:

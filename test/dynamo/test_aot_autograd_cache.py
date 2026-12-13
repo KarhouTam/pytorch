@@ -1245,8 +1245,76 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
         self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
         self.assertEqual(counters["aot_autograd"]["autograd_cache_saved"], 0)
 
-    @unittest.skipIf(not HAS_ACCELERATOR, "requires accelerator")
-    @requires_triton()
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch({"enable_autograd_cache": True})
+    @parametrize("packet", (False, True))
+    def test_custom_op_fake_change_misses(self, packet):
+        keep_strides = False
+        name = f"aot_fake_change_{int(packet)}"
+
+        @torch.library.custom_op(f"mylib::{name}", mutates_args=())
+        def op(x: torch.Tensor) -> torch.Tensor:
+            if keep_strides:
+                return x.clone()
+            return x.clone(memory_format=torch.contiguous_format)
+
+        call = getattr(torch.ops.mylib, name)
+        if not packet:
+            call = call.default
+
+        def fn(x):
+            return call(x * 2) + 1
+
+        x = torch.randn(64, 32).t()
+        op.register_fake(lambda x: x.new_empty(x.shape))
+        self.assertEqual(torch.compile(fn, backend="inductor")(x), fn(x))
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
+
+        self._clear_dynamo_and_codecache()
+        self.assertEqual(torch.compile(fn, backend="inductor")(x), fn(x))
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
+        self._clear_dynamo_and_codecache()
+        keep_strides = True
+        op.register_fake(lambda x: torch.empty_like(x))
+        self.assertEqual(torch.compile(fn, backend="inductor")(x), fn(x))
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
+        self._clear_dynamo_and_codecache()
+        op._opoverload.tags.append(torch.Tag.needs_contiguous_strides)
+        self.addCleanup(op._opoverload.tags.remove, torch.Tag.needs_contiguous_strides)
+        self.assertEqual(torch.compile(fn, backend="inductor")(x), fn(x))
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 3)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @inductor_config.patch("custom_op_cache_identity_strict", True)
+    @functorch_config.patch({"enable_autograd_cache": True})
+    def test_custom_op_autograd_formula_bypasses_aot_cache(self):
+        @torch.library.custom_op("test_aot_bypass::scale", mutates_args=())
+        def scale(x: torch.Tensor) -> torch.Tensor:
+            return x * 2.0
+
+        @scale.register_fake
+        def _(x: torch.Tensor) -> torch.Tensor:
+            return x.clone()
+
+        scale.register_autograd(lambda ctx, grad: (grad * 2.0,))
+
+        def fn(t):
+            return torch.ops.test_aot_bypass.scale(t).sum()
+
+        x = torch.randn(8, requires_grad=True)
+        torch.compile(fn, backend="inductor")(x).backward()
+
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_bypass"], 1)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 0)
+        # The traced graphs carry the formula, so the FX layer still caches.
+        self.assertEqual(counters["inductor"]["fxgraph_cache_bypass"], 0)
+
     @requires_gpu_and_triton
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
@@ -1535,6 +1603,135 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
         self.assertEqual(counters["aot_autograd"]["autograd_cache_saved"], 2)
 
         self.assertEqual(fn(a2), result)
+
+    @requires_gpu_and_triton
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @inductor_config.patch("custom_op_cache_identity_strict", True)
+    @functorch_config.patch({"enable_autograd_cache": True})
+    def test_triton_op_undeclared_bypasses_aot_only(self):
+        @triton.jit
+        def scale_kernel(x_ptr, out_ptr, scale, n, BLOCK: tl.constexpr):
+            offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = offsets < n
+            x = tl.load(x_ptr + offsets, mask=mask)
+            tl.store(out_ptr + offsets, x * scale, mask=mask)
+
+        @torch.library.triton_op("test::strict_triton_op", mutates_args=())
+        def scale(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            torch.library.wrap_triton(scale_kernel)[(triton.cdiv(x.numel(), 128),)](
+                x, out, 2.0, x.numel(), BLOCK=128
+            )
+            return out
+
+        x = torch.ones(8, device=GPU_TYPE)
+        result = torch.compile(lambda t: torch.ops.test.strict_triton_op(t))(x)
+        self.assertEqual(result, x * 2.0)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_bypass"], 1)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 0)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_bypass"], 0)
+
+    @requires_gpu_and_triton
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @inductor_config.patch("custom_op_cache_identity_strict", True)
+    @functorch_config.patch({"enable_autograd_cache": True})
+    def test_triton_op_identity_controls_aot_cache(self):
+        @triton.jit
+        def scale_kernel(x_ptr, out_ptr, scale, n, BLOCK: tl.constexpr):
+            offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = offsets < n
+            x = tl.load(x_ptr + offsets, mask=mask)
+            tl.store(out_ptr + offsets, x * scale, mask=mask)
+
+        def register(scale, identity):
+            @torch.library.triton_op(
+                "test::identity_triton_op",
+                mutates_args=(),
+                cache_identity=identity,
+            )
+            def scale_op(x: torch.Tensor) -> torch.Tensor:
+                out = torch.empty_like(x)
+                torch.library.wrap_triton(scale_kernel)[
+                    (triton.cdiv(x.numel(), 128),)
+                ](x, out, scale, x.numel(), BLOCK=128)
+                return out
+
+            return scale_op
+
+        def run(scale, identity):
+            register(scale, identity)
+            x = torch.ones(8, device=GPU_TYPE)
+            result = torch.compile(lambda t: torch.ops.test.identity_triton_op(t))(x)
+            return (
+                counters["aot_autograd"]["autograd_cache_bypass"],
+                counters["aot_autograd"]["autograd_cache_hit"],
+                counters["aot_autograd"]["autograd_cache_miss"],
+                result,
+            )
+
+        counters.clear()
+        bypass, hit, miss, result = run(2.0, "v1")
+        self.assertEqual((bypass, hit, miss), (0, 0, 1))
+        self.assertEqual(result, torch.full_like(result, 2.0))
+        self._clear_dynamo_and_codecache()
+        counters.clear()
+        bypass, hit, miss, result = run(2.0, "v1")
+        self.assertEqual((bypass, hit, miss), (0, 1, 0))
+        self.assertEqual(result, torch.full_like(result, 2.0))
+        self._clear_dynamo_and_codecache()
+        # A stale user attestation is user error: the body changed, the identity did not.
+        counters.clear()
+        bypass, hit, miss, result = run(3.0, "v1")
+        self.assertEqual((bypass, hit, miss), (0, 1, 0))
+        self.assertEqual(result, torch.full_like(result, 2.0))
+        self._clear_dynamo_and_codecache()
+        counters.clear()
+        bypass, hit, miss, result = run(3.0, "v2")
+        self.assertEqual((bypass, hit, miss), (0, 0, 1))
+        self.assertEqual(result, torch.full_like(result, 3.0))
+
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch({"enable_autograd_cache": True})
+    def test_custom_op_mutates_args_invalidation(self):
+        def register(lib, *, mutates_out):
+            def mul_out(x: torch.Tensor, y: torch.Tensor, *, out: torch.Tensor) -> None:
+                torch.mul(torch.mul(x, y), x, out=out)
+
+            mutates_args = ["out"] if mutates_out else []
+            schema = torch.library.infer_schema(mul_out, mutates_args=mutates_args)
+            lib.define("mul" + schema)
+            lib.impl("mul", mul_out, "CompositeExplicitAutograd")
+            lib._register_fake("mul", lambda x, y, *, out: None)
+
+        def fn(x, y):
+            out = torch.empty_like(x)
+            torch.ops.test_mutates_cache.mul(x, y, out=out)
+            return out
+
+        x = torch.randn(8)
+        y = torch.randn(8)
+
+        with torch.library._scoped_library("test_mutates_cache", "FRAGMENT") as lib:
+            register(lib, mutates_out=False)
+            torch.compile(fn, backend="inductor")(x, y)
+
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 0)
+
+        self._clear_dynamo_and_codecache()
+
+        with torch.library._scoped_library("test_mutates_cache", "FRAGMENT") as lib:
+            register(lib, mutates_out=True)
+            # The non-mutating entry was compiled with the call dead code
+            # eliminated, so it must not be reused for the mutating schema.
+            result = torch.compile(fn, backend="inductor")(x, y)
+
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 0)
+        self.assertEqual(result, x * y * x)
 
     @requires_gpu_and_triton
     @inductor_config.patch("fx_graph_remote_cache", False)
@@ -4021,6 +4218,30 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
                     None,
                     act_input_paths=act_input_paths,
                 )
+
+    def test_undeclared_autograd_formula_bypasses(self):
+        def key(ns, *, formula_identity=None):
+            with torch.library._scoped_library(ns, "FRAGMENT") as lib:
+                lib.define("scale(Tensor x) -> Tensor")
+                lib.impl("scale", lambda x: x, "CompositeExplicitAutograd")
+                lib._register_fake("scale", lambda x: x.clone())
+                torch.library.register_autograd(
+                    f"{ns}::scale",
+                    lambda ctx, grad: (grad,),
+                    lib=lib,
+                    cache_identity=formula_identity,
+                )
+                return self.gen_cache_key(
+                    lambda x: getattr(torch.ops, ns).scale(x), self.default_config()
+                )
+
+        with inductor_config.patch(custom_op_cache_identity_strict=True):
+            with self.assertRaisesRegex(BypassAOTAutogradCache, "autograd formula"):
+                key("test_aot_formula_a")
+            key("test_aot_formula_b", formula_identity="v1")
+        key("test_aot_formula_e")
+        with inductor_config.patch(custom_op_cache_identity=False):
+            key("test_aot_formula_f")
 
     @parametrize("strict_mode", ["autograd_cache", "precompile"])
     def test_compiled_graph_wrapper_skips_lookup_in_strict_mode(self, strict_mode):

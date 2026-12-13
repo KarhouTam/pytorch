@@ -13,7 +13,7 @@ from torch import _C, _ops, Tensor
 from torch.types import _dtype
 from torch.utils._exposed_in import exposed_in
 
-from . import autograd, utils
+from . import autograd, cache_identity as _cache_identity, utils
 from .effects import EffectType
 from .opaque_object import _resolve_opaque_type_names_in_schema
 
@@ -665,6 +665,7 @@ class CustomOpDef:
         /,
         *,
         setup_context: Callable | None = None,
+        cache_identity: str | None = None,
     ) -> None:
         r"""Register a backward formula for this custom op.
 
@@ -708,6 +709,15 @@ class CustomOpDef:
         If you need different autograd behavior on different devices, then we
         recommend creating two different custom operators, one for each device
         that needs different behavior, and switching between them at runtime.
+
+        ``cache_identity`` identifies this formula to ``torch.compile``. Its
+        caches are keyed on this value in place of the formula, which is traced
+        into the backward graph after the AOTAutograd cache key is computed.
+        Pass a value that changes whenever the formula, or anything it calls,
+        changes. Without one, a change to the formula cannot be detected:
+        compiled artifacts may be reused across the change, or, when strict
+        caching is enabled, graphs that use the operator are not cached by
+        AOTAutogradCache.
 
         Examples:
             >>> import torch
@@ -756,6 +766,7 @@ class CustomOpDef:
             >>> assert torch.allclose(grad_x, torch.full_like(x, 3.14))
 
         """
+        _cache_identity.validate_cache_identity(cache_identity)
         schema = self._opoverload._schema
         if utils.is_out(self._opoverload):
             raise RuntimeError(
@@ -771,6 +782,14 @@ class CustomOpDef:
 
         self._backward_fn = backward
         self._setup_context_fn = setup_context
+        handle = _cache_identity.record_autograd(
+            self._opoverload._name,
+            backward,
+            setup_context,
+            cache_identity,
+            self,
+        )
+        self._lib._registration_handles.append(handle)
 
     def _register_to_dispatcher(self, tags: Sequence[_C.Tag]) -> None:
         schema_str = self._name + self._schema

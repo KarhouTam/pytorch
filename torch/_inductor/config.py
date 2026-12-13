@@ -149,6 +149,27 @@ remote_gemm_autotune_cache: bool = False
 # None: Not set -- Off for OSS, JustKnobs based for internal
 fx_graph_remote_cache: bool | None = fx_graph_remote_cache_default()
 
+# Key the FX and AOTAutograd caches on what a user declared about a custom
+# operator (schema, effects, alias analysis, autograd formula, ...), not just
+# on the serialized graph. With `custom_op_cache_identity_strict`, graphs that
+# use an operator whose autograd formula has no identity are compiled but not
+# cached by AOTAutogradCache; without it the formula is left out of the key.
+# See pytorch/pytorch#187319.
+custom_op_cache_identity: bool = Config(
+    env_name_force="TORCHINDUCTOR_CUSTOM_OP_CACHE_IDENTITY",
+    default=True,
+)
+
+# Part of the above that changes behaviour rather than only key material: an
+# operator whose Python autograd formula does not declare `cache_identity=`
+# makes its graphs uncached by AOTAutogradCache instead of silently stale. Off
+# for now: `cache_identity=` has to reach users before their graphs lose the
+# cache, so the flip is a separate step.
+custom_op_cache_identity_strict: bool = Config(
+    env_name_force="TORCHINDUCTOR_CUSTOM_OP_CACHE_IDENTITY_STRICT",
+    default=False,
+)
+
 # should we bundle triton caching into fx graph cache
 bundle_triton_into_fx_graph_cache: bool | None = (
     bundle_triton_into_fx_graph_cache_default()
@@ -3830,6 +3851,10 @@ _cache_config_ignore_prefix: list[str] = [
     # cache related options are not relevant to cache results
     "fx_graph_cache",
     "fx_graph_remote_cache",
+    # The identity attribute is present only when collection is enabled, and
+    # strict only decides whether an unidentified formula bypasses lookup.
+    "custom_op_cache_identity",
+    "custom_op_cache_identity_strict",
     "autotune_local_cache",
     "autotune_remote_cache",
     "bundled_autotune_remote_cache",

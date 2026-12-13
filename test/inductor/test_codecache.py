@@ -2,6 +2,7 @@
 import base64
 import copy
 import functools
+import gc
 import hashlib
 import io
 import json
@@ -80,6 +81,7 @@ from torch._inductor.triton_bundler import (
 )
 from torch._inductor.utils import clear_caches, fresh_cache
 from torch._library import capture_triton
+from torch._library.cache_identity import UnidentifiableRegistration
 from torch._subclasses import FakeTensorMode
 from torch._subclasses.fake_tensor import maybe_get_fake_mode
 from torch._utils_internal import get_file_path
@@ -817,6 +819,184 @@ class TestFxGraphCache(TestCase):
         PyCodeCache.cache_clear(purge=True)
         torch._dynamo.reset()
         clear_caches()
+
+    @unittest.skipIf(IS_FBCODE or IS_SANDCASTLE, "Skip in fbcode/sandcastle")
+    def test_custom_op_schema_change_misses_across_processes(self):
+        # pytorch/pytorch#187319: two processes, one cache dir, only
+        # mutates_args differs. The second must not reuse the first's entry.
+        step = textwrap.dedent(
+            """
+            import sys
+            import torch
+            from torch._dynamo.utils import counters
+            from torch._inductor import config
+
+            config.fx_graph_cache = True
+            config.fx_graph_remote_cache = False
+            mutates_out = sys.argv[1] == "1"
+
+            lib = torch.library.Library("test_xproc_cache", "FRAGMENT")
+
+            def mul_out(x: torch.Tensor, y: torch.Tensor, *, out: torch.Tensor) -> None:
+                torch.mul(torch.mul(x, y), x, out=out)
+
+            lib.define(
+                "mul"
+                + torch.library.infer_schema(
+                    mul_out, mutates_args=["out"] if mutates_out else []
+                )
+            )
+            lib.impl("mul", mul_out, "CompositeExplicitAutograd")
+            lib._register_fake("mul", lambda x, y, *, out: None)
+
+            def fn(x, y):
+                out = torch.ones_like(x)
+                torch.ops.test_xproc_cache.mul(x, y, out=out)
+                return out
+
+            x = torch.full((8,), 2.0)
+            y = torch.full((8,), 3.0)
+            result = torch.compile(fn, backend="inductor")(x, y)
+            hits = (
+                counters["aot_autograd"]["autograd_cache_hit"]
+                + counters["inductor"]["fxgraph_cache_hit"]
+            )
+            print(hits, float(result.sum()))
+            """
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env = os.environ.copy()
+            env["TORCHINDUCTOR_CACHE_DIR"] = tmpdir
+
+            def run(mutates_out):
+                out = subprocess.check_output(
+                    [sys.executable, "-c", step, mutates_out], env=env
+                )
+                hits, total = out.decode().strip().split()
+                return int(hits), float(total)
+
+            # The non-mutating schema lets Inductor drop the call, so out stays ones.
+            self.assertEqual(run("0"), (0, 8.0))
+            self.assertEqual(run("1"), (0, 96.0))
+            hits, total = run("0")
+            self.assertGreater(hits, 0)
+            self.assertEqual(total, 8.0)
+
+    @unittest.skipIf(IS_FBCODE or IS_SANDCASTLE, "Skip in fbcode/sandcastle")
+    def test_custom_op_formula_change_bypasses_aot_only_across_processes(self):
+        # An undeclared autograd formula changes the backward graph AOTAutograd
+        # traces, so the AOT entry must not be reused. The FX keys are computed
+        # from the traced graphs, so the unchanged forward still hits.
+        step = textwrap.dedent(
+            """
+            import sys
+            import torch
+            from torch._dynamo.utils import counters
+            from torch._inductor import config
+
+            config.fx_graph_cache = True
+            config.fx_graph_remote_cache = False
+            config.custom_op_cache_identity_strict = True
+            factor = float(sys.argv[1])
+
+            lib = torch.library.Library("test_xproc_formula", "FRAGMENT")
+            lib.define("scale(Tensor x) -> Tensor")
+            lib.impl("scale", lambda x: x * 2.0, "CompositeExplicitAutograd")
+            lib._register_fake("scale", lambda x: x.clone())
+            torch.library.register_autograd(
+                "test_xproc_formula::scale",
+                lambda ctx, grad: (grad * factor,),
+                setup_context=lambda ctx, inputs, output: None,
+                lib=lib,
+            )
+
+            def fn(x):
+                return torch.ops.test_xproc_formula.scale(x).sum()
+
+            x = torch.ones(4, requires_grad=True)
+            torch.compile(fn, backend="inductor")(x).backward()
+            print(
+                counters["aot_autograd"]["autograd_cache_bypass"],
+                counters["aot_autograd"]["autograd_cache_hit"],
+                counters["inductor"]["fxgraph_cache_bypass"],
+                counters["inductor"]["fxgraph_cache_hit"],
+                counters["inductor"]["fxgraph_cache_miss"],
+                float(x.grad.sum()),
+            )
+            """
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env = os.environ.copy()
+            env["TORCHINDUCTOR_CACHE_DIR"] = tmpdir
+
+            def run(factor):
+                out = subprocess.check_output(
+                    [sys.executable, "-c", step, factor], env=env
+                )
+                return tuple(float(v) for v in out.decode().strip().split())
+
+            # aot bypass, aot hit, fx bypass, fx hit, fx miss, grad
+            self.assertEqual(run("1"), (1, 0, 0, 0, 2, 4.0))
+            self.assertEqual(run("2"), (1, 0, 0, 1, 1, 8.0))
+            self.assertEqual(run("2"), (1, 0, 0, 2, 0, 8.0))
+
+    @unittest.skipIf(IS_FBCODE or IS_SANDCASTLE, "Skip in fbcode/sandcastle")
+    def test_custom_op_formula_identity_controls_aot_cache_across_processes(self):
+        step = textwrap.dedent(
+            """
+            import sys
+            import torch
+            from torch._dynamo.utils import counters
+            from torch._inductor import config
+
+            config.fx_graph_cache = True
+            config.fx_graph_remote_cache = False
+            config.custom_op_cache_identity_strict = True
+            factor = float(sys.argv[1])
+            identity = sys.argv[2]
+
+            lib = torch.library.Library("test_xproc_formula_identity", "FRAGMENT")
+            lib.define("scale(Tensor x) -> Tensor")
+            lib.impl("scale", lambda x: x * 2.0, "CompositeExplicitAutograd")
+            lib._register_fake("scale", lambda x: x.clone())
+            torch.library.register_autograd(
+                "test_xproc_formula_identity::scale",
+                lambda ctx, grad: (grad * factor,),
+                setup_context=lambda ctx, inputs, output: None,
+                lib=lib,
+                cache_identity=identity,
+            )
+
+            def fn(x):
+                return torch.ops.test_xproc_formula_identity.scale(x).sum()
+
+            x = torch.ones(4, requires_grad=True)
+            torch.compile(fn, backend="inductor")(x).backward()
+            print(
+                counters["aot_autograd"]["autograd_cache_bypass"],
+                counters["aot_autograd"]["autograd_cache_hit"],
+                counters["aot_autograd"]["autograd_cache_miss"],
+                float(x.grad.sum()),
+            )
+            """
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env = os.environ.copy()
+            env["TORCHINDUCTOR_CACHE_DIR"] = tmpdir
+
+            def run(factor, identity):
+                out = subprocess.check_output(
+                    [sys.executable, "-c", step, factor, identity], env=env
+                )
+                return tuple(float(v) for v in out.decode().strip().split())
+
+            # aot bypass, aot hit, aot miss, grad
+            self.assertEqual(run("1", "v1"), (0, 0, 1, 4.0))
+            self.assertEqual(run("1", "v1"), (0, 1, 0, 4.0))
+            # A stale user attestation is user error: the identity did not change.
+            self.assertEqual(run("2", "v1"), (0, 1, 0, 4.0))
+            self.assertEqual(run("2", "v2"), (0, 0, 1, 8.0))
+            self.assertEqual(run("2", "v2"), (0, 1, 0, 8.0))
 
     @config.patch({"fx_graph_cache": True})
     @config.patch({"fx_graph_remote_cache": False})
@@ -2226,6 +2406,81 @@ class TestFxGraphCache(TestCase):
         # A differently-aligned input must NOT trigger a recompile.
         self.assertEqual(fn(unaligned), compiled_fn(unaligned))
         self.assertEqual(backend.frame_count, 1)
+
+    @config.patch({"fx_graph_cache": True})
+    @config.patch({"fx_graph_remote_cache": False})
+    @parametrize("dynamic", (False, True))
+    @parametrize("kind", ("functional", "mutating", "effectful", "nested"))
+    def test_custom_op_fake_change_misses(self, dynamic, kind):
+        keep_strides = False
+        name = f"mylib::fake_change_{kind}_{int(dynamic)}"
+
+        @torch.library.custom_op(
+            name, mutates_args=["out"] if kind == "mutating" else ()
+        )
+        def op(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+            if kind == "mutating":
+                out.copy_(x)
+            if keep_strides:
+                return x.clone()
+            return x.clone(memory_format=torch.contiguous_format)
+
+        if kind == "effectful":
+            lib_ctx = torch.library._scoped_library("mylib", "FRAGMENT")
+            lib = lib_ctx.__enter__()
+            self.addCleanup(lib_ctx.__exit__, None, None, None)
+            torch.library._register_effectful_op(name, _EffectType.ORDERED, lib=lib)
+
+        def call_op(x):
+            return op(x * 2, torch.empty_like(x)) + 1
+
+        region = torch.compiler.nested_compile_region(call_op)
+
+        def fn(x):
+            if kind == "nested":
+                return region(x) + region(x)
+            return call_op(x)
+
+        x = torch.randn(64, 32).t()
+        op.register_fake(lambda x, out: x.new_empty(x.shape))
+        self.assertEqual(torch.compile(fn, dynamic=dynamic)(x), fn(x))
+        self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 1)
+
+        self.reset()
+        self.assertEqual(torch.compile(fn, dynamic=dynamic)(x), fn(x))
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
+
+        self.reset()
+        keep_strides = True
+        op.register_fake(lambda x, out: torch.empty_like(x))
+        self.assertEqual(torch.compile(fn, dynamic=dynamic)(x), fn(x))
+        self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
+
+    @config.patch({"fx_graph_cache": True})
+    @config.patch({"fx_graph_remote_cache": False})
+    def test_custom_op_tags_change_misses(self):
+        @torch.library.custom_op("mylib::tags_change_fx", mutates_args=())
+        def op(x: torch.Tensor) -> torch.Tensor:
+            return x.clone()
+
+        @op.register_fake
+        def _(x: torch.Tensor) -> torch.Tensor:
+            return torch.empty_like(x)
+
+        def fn(x):
+            return op(x * 2) + 1
+
+        x = torch.randn(64, 32).t()
+        self.assertEqual(torch.compile(fn)(x), fn(x))
+        self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 1)
+
+        self.reset()
+        op._opoverload.tags.append(torch.Tag.needs_contiguous_strides)
+        self.addCleanup(op._opoverload.tags.remove, torch.Tag.needs_contiguous_strides)
+        self.assertEqual(torch.compile(fn)(x), fn(x))
+        self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 0)
 
     @config.patch({"fx_graph_cache": True})
     @config.patch({"fx_graph_remote_cache": False})
@@ -3946,6 +4201,7 @@ class _TestCustomPartitionerFn(CustomPartitionerFn):
         return self._uuid
 
 
+@instantiate_parametrized_tests
 class TestFxGraphCacheHashing(TestCase):
     def test_hash_aten_c_shim_ops(self):
         from torch._inductor.codegen.common import get_device_op_overrides
@@ -3982,6 +4238,691 @@ class TestFxGraphCacheHashing(TestCase):
         result = graph.call_function(torch.empty, ((4,),), kwargs)
         graph.output(result)
         return torch.fx.GraphModule({}, graph)
+
+    def _custom_op_graph_cache_key(
+        self, *, qualname, mutates_out, target_kind, tags=()
+    ):
+        namespace, name = qualname.split("::")
+        with torch.library._scoped_library(namespace, "FRAGMENT") as lib:
+
+            def mul_out(x: torch.Tensor, y: torch.Tensor, *, out: torch.Tensor) -> None:
+                return None
+
+            mutates_args = ["out"] if mutates_out else []
+            schema = torch.library.infer_schema(mul_out, mutates_args=mutates_args)
+            lib.define(name + schema, tags=tags)
+            packet = getattr(getattr(torch.ops, namespace), name)
+            op = packet.default
+
+            graph = torch.fx.Graph()
+            x = graph.placeholder("x")
+            y = graph.placeholder("y")
+            out = graph.placeholder("out")
+            if target_kind == "auto_functionalized":
+                from torch._higher_order_ops.auto_functionalize import (
+                    auto_functionalized,
+                )
+
+                graph.call_function(
+                    auto_functionalized, (op,), {"x": x, "y": y, "out": out}
+                )
+            else:
+                target = packet if target_kind == "packet" else op
+                graph.call_function(target, (x, y), {"out": out})
+            graph.output(out)
+            gm = torch.fx.GraphModule({}, graph)
+
+            with FakeTensorMode():
+                example_inputs = [torch.empty(4), torch.empty(4), torch.empty(4)]
+            return self._fx_graph_cache_key(gm, example_inputs)
+
+    @parametrize("target_kind", ("overload", "packet", "auto_functionalized"))
+    def test_custom_op_mutates_args_affects_cache_key(self, target_kind):
+        def key(mutates_out):
+            return self._custom_op_graph_cache_key(
+                qualname="test_fx_cache_schema::mul",
+                mutates_out=mutates_out,
+                target_kind=target_kind,
+            )
+
+        self.assertNotEqual(key(False), key(True))
+
+    def test_custom_op_tags_affect_cache_key(self):
+        def key(tags):
+            return self._custom_op_graph_cache_key(
+                qualname="test_fx_cache_schema::mul",
+                mutates_out=True,
+                target_kind="overload",
+                tags=tags,
+            )
+
+        self.assertNotEqual(key(()), key((torch.Tag.needs_fixed_stride_order,)))
+
+    def test_python_defined_aten_op_affects_cache_key(self):
+        # Ops defined from Python in the aten namespace are not covered by the
+        # PyTorch source hash, so their schema is key material as well.
+        def key(mutates_out):
+            return self._custom_op_graph_cache_key(
+                qualname="aten::test_fx_cache_schema_mul",
+                mutates_out=mutates_out,
+                target_kind="overload",
+            )
+
+        self.assertNotEqual(key(False), key(True))
+
+    def test_python_defined_aten_output_metadata_is_keyed(self):
+        with torch.library._scoped_library("aten", "FRAGMENT") as lib:
+            lib.define("test_fx_cache_python_aten(Tensor x) -> Tensor")
+            op = torch.ops.aten.test_fx_cache_python_aten.default
+            graph = torch.fx.Graph()
+            x = graph.placeholder("x")
+            node = graph.call_function(op, (x,))
+            graph.output(node)
+            gm = torch.fx.GraphModule({}, graph)
+
+            def key(value):
+                node.meta["val"] = value
+                details = FxGraphHashDetails(gm, [], {}, [])
+                self.assertTrue(hasattr(details, "custom_op_output_metadata"))
+                return FxGraphCachePickler(gm).get_hash(details)
+
+            self.assertNotEqual(
+                key(torch.empty((4, 8), device="meta")),
+                key(torch.empty((8, 4), device="meta").t()),
+            )
+
+    def test_cache_policy_flags_do_not_change_aten_only_key(self):
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        graph.output(graph.call_function(torch.ops.aten.relu.default, (x,)))
+        gm = torch.fx.GraphModule({}, graph)
+
+        def key(**patches):
+            with config.patch(patches):
+                return FxGraphCachePickler(gm).get_hash(
+                    FxGraphHashDetails(gm, [], {}, [])
+                )
+
+        self.assertEqual(
+            key(custom_op_cache_identity=False),
+            key(custom_op_cache_identity=True, custom_op_cache_identity_strict=True),
+        )
+
+    def test_strict_flag_does_not_change_identifiable_custom_op_key(self):
+        with torch.library._scoped_library(
+            "test_fx_cache_strict_key", "FRAGMENT"
+        ) as lib:
+            lib.define("f(Tensor x) -> Tensor")
+            op = torch.ops.test_fx_cache_strict_key.f.default
+            torch.library.register_autograd(
+                op,
+                lambda ctx, grad: (grad,),
+                setup_context=lambda ctx, inputs, output: None,
+                lib=lib,
+                cache_identity="v1",
+            )
+            graph = torch.fx.Graph()
+            x = graph.placeholder("x")
+            graph.output(graph.call_function(op, (x,)))
+            gm = torch.fx.GraphModule({}, graph)
+
+            def key(strict):
+                with config.patch(custom_op_cache_identity_strict=strict):
+                    return FxGraphCachePickler(gm).get_hash(
+                        FxGraphHashDetails(gm, [], {}, [])
+                    )
+
+            self.assertEqual(key(False), key(True))
+
+    def test_master_switch_changes_custom_op_key(self):
+        with torch.library._scoped_library(
+            "test_fx_cache_master_key", "FRAGMENT"
+        ) as lib:
+            lib.define("f(Tensor x) -> Tensor")
+            op = torch.ops.test_fx_cache_master_key.f.default
+            graph = torch.fx.Graph()
+            x = graph.placeholder("x")
+            graph.output(graph.call_function(op, (x,)))
+            gm = torch.fx.GraphModule({}, graph)
+
+            def key(enabled):
+                with config.patch(custom_op_cache_identity=enabled):
+                    return FxGraphCachePickler(gm).get_hash(
+                        FxGraphHashDetails(gm, [], {}, [])
+                    )
+
+            self.assertNotEqual(key(False), key(True))
+
+    def test_builtin_ops_do_not_add_key_material(self):
+        # An ATen-only graph gets neither identity nor custom-op metadata.
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        graph.output(graph.call_function(torch.ops.aten.relu.default, (x,)))
+        gm = torch.fx.GraphModule({}, graph)
+        with FakeTensorMode():
+            details = FxGraphHashDetails(gm, [torch.empty(4)], cast(Any, {}), [])
+
+        self.assertFalse(hasattr(details, "custom_op_identity"))
+
+    def _identity_material(self, op):
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        graph.output(graph.call_function(op, (x,)))
+        gm = torch.fx.GraphModule({}, graph)
+        with FakeTensorMode():
+            details = FxGraphHashDetails(gm, [torch.empty(4)], cast(Any, {}), [])
+        material = getattr(details, "custom_op_identity", ())
+        return tuple(pair for entry in material for pair in entry)
+
+    def test_declarative_registrations_affect_cache_key(self):
+        def alias_analysis(alias):
+            with torch.library._scoped_library(
+                "test_fx_cache_alias", "FRAGMENT"
+            ) as lib:
+                lib.define("mul(Tensor x) -> Tensor", alias_analysis=alias)
+                return self._identity_material(
+                    torch.ops.test_fx_cache_alias.mul.default
+                )
+
+        def symm_mem_args(arg_names):
+            with torch.library._scoped_library("test_fx_cache_symm", "FRAGMENT") as lib:
+                lib.define("all_reduce(Tensor input, str group_name) -> Tensor")
+                if arg_names:
+                    lib.register_symm_mem_args("all_reduce", arg_names)
+                return self._identity_material(
+                    torch.ops.test_fx_cache_symm.all_reduce.default
+                )
+
+        self.assertNotEqual(alias_analysis(""), alias_analysis("CONSERVATIVE"))
+        self.assertNotEqual(symm_mem_args([]), symm_mem_args(["input"]))
+
+    def test_alias_analysis_is_keyed_per_overload(self):
+        with torch.library._scoped_library(
+            "test_fx_cache_alias_overload", "FRAGMENT"
+        ) as lib:
+            lib.define("f(Tensor x) -> Tensor", alias_analysis="CONSERVATIVE")
+            lib.define("f.other(Tensor x) -> Tensor", alias_analysis="FROM_SCHEMA")
+            packet = torch.ops.test_fx_cache_alias_overload.f
+            self.assertIn(
+                ("alias_analysis", "CONSERVATIVE"),
+                self._identity_material(packet.default),
+            )
+            self.assertIn(
+                ("alias_analysis", "FROM_SCHEMA"),
+                self._identity_material(packet.other),
+            )
+
+    def test_alias_analysis_survives_other_overload_destroy(self):
+        first = torch.library.Library("test_fx_cache_alias_destroy", "FRAGMENT")
+        second = torch.library.Library("test_fx_cache_alias_destroy", "FRAGMENT")
+        self.addCleanup(first._destroy)
+        self.addCleanup(second._destroy)
+        first.define("f.one(Tensor x) -> Tensor", alias_analysis="CONSERVATIVE")
+        second.define("f.two(Tensor x) -> Tensor", alias_analysis="FROM_SCHEMA")
+        op = torch.ops.test_fx_cache_alias_destroy.f.one
+        second._destroy()
+        self.assertIn(
+            ("alias_analysis", "CONSERVATIVE"), self._identity_material(op)
+        )
+
+    def test_custom_op_formula_identity_is_forwarded(self):
+        @torch.library.custom_op(
+            "test_fx_cache_custom_formula::scale", mutates_args=()
+        )
+        def scale(x: torch.Tensor) -> torch.Tensor:
+            return x.clone()
+
+        torch.library.register_autograd(
+            scale,
+            lambda ctx, grad: (grad,),
+            setup_context=lambda ctx, inputs, output: None,
+            cache_identity="v1",
+        )
+        self.assertIn(
+            ("autograd", "v1"), self._identity_material(scale._opoverload)
+        )
+
+    def test_custom_op_method_formula_identity(self):
+        @torch.library.custom_op("test_fx_cache_custom_method::scale", mutates_args=())
+        def scale(x: torch.Tensor) -> torch.Tensor:
+            return x.clone()
+
+        scale.register_autograd(
+            lambda ctx, grad: (grad,),
+            setup_context=lambda ctx, inputs, output: None,
+            cache_identity="v2",
+        )
+        self.assertIn(
+            ("autograd", "v2"), self._identity_material(scale._opoverload)
+        )
+
+    @requires_triton()
+    def test_triton_op_is_an_opaque_registration(self):
+        import triton.language as tl
+
+        from torch._library.cache_identity import op_cache_identity
+
+        @triton.jit
+        def kernel(x_ptr, out_ptr, n, BLOCK: tl.constexpr):
+            offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = offsets < n
+            tl.store(out_ptr + offsets, tl.load(x_ptr + offsets, mask=mask), mask=mask)
+
+        @torch.library.triton_op(
+            "test_fx_cache_triton_opaque::copy", mutates_args=()
+        )
+        def copy(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            torch.library.wrap_triton(kernel)[(triton.cdiv(x.numel(), 128),)](
+                x, out, x.numel(), BLOCK=128
+            )
+            return out
+
+        op = copy._opoverload
+        with self.assertRaisesRegex(
+            UnidentifiableRegistration, "triton_op.*cache_identity"
+        ):
+            op_cache_identity(op, strict=True)
+
+    @requires_triton()
+    def test_triton_op_identity_is_keyed(self):
+        import triton.language as tl
+
+        @triton.jit
+        def kernel(x_ptr, out_ptr, n, BLOCK: tl.constexpr):
+            offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = offsets < n
+            tl.store(out_ptr + offsets, tl.load(x_ptr + offsets, mask=mask), mask=mask)
+
+        @torch.library.triton_op(
+            "test_fx_cache_triton_identity::copy",
+            mutates_args=(),
+            cache_identity="copy-v1",
+        )
+        def copy(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            torch.library.wrap_triton(kernel)[(triton.cdiv(x.numel(), 128),)](
+                x, out, x.numel(), BLOCK=128
+            )
+            return out
+
+        self.assertIn(
+            ("triton_op", "copy-v1"), self._identity_material(copy._opoverload)
+        )
+
+    @requires_triton()
+    def test_triton_op_reregistration_forgets_previous_identity(self):
+        import triton.language as tl
+
+        from torch._library.cache_identity import op_cache_identity
+
+        @triton.jit
+        def kernel(x_ptr, out_ptr, n, BLOCK: tl.constexpr):
+            offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = offsets < n
+            tl.store(out_ptr + offsets, tl.load(x_ptr + offsets, mask=mask), mask=mask)
+
+        def register(cache_identity):
+            @torch.library.triton_op(
+                "test_fx_cache_triton_forget::copy",
+                mutates_args=(),
+                cache_identity=cache_identity,
+            )
+            def copy(x: torch.Tensor) -> torch.Tensor:
+                out = torch.empty_like(x)
+                torch.library.wrap_triton(kernel)[(triton.cdiv(x.numel(), 128),)](
+                    x, out, x.numel(), BLOCK=128
+                )
+                return out
+
+            return copy
+
+        register("copy-v1")
+        op = register(None)._opoverload
+        with self.assertRaisesRegex(UnidentifiableRegistration, "triton_op"):
+            op_cache_identity(op, strict=True)
+
+    @requires_triton()
+    def test_triton_op_identity_validation_precedes_registration(self):
+        with self.assertRaisesRegex(TypeError, "cache_identity"):
+            torch.library.triton_op(
+                "test_fx_cache_triton_validation::copy",
+                mutates_args=(),
+                cache_identity=1,
+            )
+        with self.assertRaisesRegex(ValueError, "non-empty"):
+            torch.library.triton_op(
+                "test_fx_cache_triton_validation::copy",
+                mutates_args=(),
+                cache_identity="",
+            )
+        self.assertFalse(
+            hasattr(torch.ops.test_fx_cache_triton_validation, "copy")
+        )
+
+    def test_formula_identity_validation_precedes_registration(self):
+        from torch._library.cache_identity import op_cache_identity
+
+        with torch.library._scoped_library(
+            "test_fx_cache_formula_validation", "FRAGMENT"
+        ) as lib:
+            lib.define("f(Tensor x) -> Tensor")
+            op = torch.ops.test_fx_cache_formula_validation.f.default
+            with self.assertRaisesRegex(TypeError, "cache_identity"):
+                torch.library.register_autograd(
+                    op,
+                    lambda ctx, grad: (grad,),
+                    setup_context=lambda ctx, inputs, output: None,
+                    lib=lib,
+                    cache_identity=1,
+                )
+            with self.assertRaisesRegex(ValueError, "non-empty"):
+                torch.library.register_autograd(
+                    op,
+                    lambda ctx, grad: (grad,),
+                    setup_context=lambda ctx, inputs, output: None,
+                    lib=lib,
+                    cache_identity="",
+                )
+            with config.patch(custom_op_cache_identity_strict=True):
+                op_cache_identity(op, strict=True)
+
+    def test_definition_apis_do_not_accept_cache_identity(self):
+        with self.assertRaisesRegex(TypeError, "cache_identity"):
+            torch.library.custom_op(
+                "test_fx_cache_definition::scale",
+                mutates_args=(),
+                cache_identity="v1",
+            )
+        with torch.library._scoped_library(
+            "test_fx_cache_definition", "FRAGMENT"
+        ) as lib:
+            with self.assertRaisesRegex(TypeError, "cache_identity"):
+                lib.define("f(Tensor x) -> Tensor", cache_identity="v1")
+        with self.assertRaisesRegex(TypeError, "cache_identity"):
+            torch.library.define(
+                "test_fx_cache_definition::g",
+                "(Tensor x) -> Tensor",
+                cache_identity="v1",
+            )
+
+    def test_formula_identity_is_removed_with_default_overload(self):
+        from torch._library.cache_identity import op_cache_identity
+
+        lib = torch.library.Library("test_fx_cache_formula_forget", "FRAGMENT")
+        lib.define("f(Tensor x) -> Tensor")
+        op = torch.ops.test_fx_cache_formula_forget.f.default
+        torch.library.register_autograd(
+            op,
+            lambda ctx, grad: (grad,),
+            setup_context=lambda ctx, inputs, output: None,
+            lib=lib,
+            cache_identity="v1",
+        )
+        lib._destroy()
+        with torch.library._scoped_library(
+            "test_fx_cache_formula_forget", "FRAGMENT"
+        ) as new_lib:
+            new_lib.define("f(Tensor x) -> Tensor")
+            new_op = torch.ops.test_fx_cache_formula_forget.f.default
+            with config.patch(custom_op_cache_identity_strict=True):
+                op_cache_identity(new_op, strict=True)
+
+    def test_formula_override_destroy_restores_previous_identity(self):
+        from torch._library.cache_identity import op_cache_identity
+
+        defs = torch.library.Library("test_fx_cache_formula_restore", "FRAGMENT")
+        previous = torch.library.Library("test_fx_cache_formula_restore", "FRAGMENT")
+        overriding = torch.library.Library(
+            "test_fx_cache_formula_restore", "FRAGMENT"
+        )
+        self.addCleanup(defs._destroy)
+        self.addCleanup(previous._destroy)
+        self.addCleanup(overriding._destroy)
+        defs.define("f(Tensor x) -> Tensor")
+        op = torch.ops.test_fx_cache_formula_restore.f.default
+        torch.library.register_autograd(
+            op,
+            lambda ctx, grad: (grad * 2,),
+            setup_context=lambda ctx, inputs, output: None,
+            lib=previous,
+            cache_identity="previous",
+        )
+        torch.library.register_autograd(
+            op,
+            lambda ctx, grad: (grad * 3,),
+            setup_context=lambda ctx, inputs, output: None,
+            lib=overriding,
+            cache_identity="overriding",
+        )
+        overriding._destroy()
+        self.assertIn(("autograd", "previous"), op_cache_identity(op))
+
+    def test_failed_formula_registration_is_not_recorded(self):
+        from torch._library.cache_identity import op_cache_identity
+
+        defs = torch.library.Library("test_fx_cache_formula_failed", "FRAGMENT")
+        dead = torch.library.Library("test_fx_cache_formula_failed", "FRAGMENT")
+        self.addCleanup(defs._destroy)
+        defs.define("f(Tensor x) -> Tensor")
+        op = torch.ops.test_fx_cache_formula_failed.f.default
+        dead._destroy()
+        with self.assertRaises(AssertionError):
+            torch.library.register_autograd(
+                op,
+                lambda ctx, grad: (grad,),
+                setup_context=lambda ctx, inputs, output: None,
+                lib=dead,
+                cache_identity="stale",
+            )
+        with config.patch(custom_op_cache_identity_strict=True):
+            op_cache_identity(op, strict=True)
+
+    def test_tags_are_not_part_of_identity_material(self):
+        with torch.library._scoped_library(
+            "test_fx_cache_tag_owner", "FRAGMENT"
+        ) as lib:
+            lib.define(
+                "f(Tensor x) -> Tensor", tags=(torch.Tag.needs_fixed_stride_order,)
+            )
+            material = self._identity_material(
+                torch.ops.test_fx_cache_tag_owner.f.default
+            )
+        self.assertFalse(any(kind == "tags" for kind, _ in material))
+
+    def test_custom_op_effect_key_matches_what_inductor_reads(self):
+        unset = object()
+
+        def material(effect=unset):
+            with torch.library._scoped_library(
+                "test_fx_cache_effect", "FRAGMENT"
+            ) as lib:
+                lib.define("log(Tensor x) -> Tensor")
+                if effect is not unset:
+                    lib._register_effectful_op("test_fx_cache_effect::log", effect)
+                return self._identity_material(
+                    torch.ops.test_fx_cache_effect.log.default
+                )
+
+        # An explicit "no effect" and no registration at all read the same to Inductor.
+        self.assertEqual(material(None), material())
+        self.assertNotEqual(material(None), material(_EffectType.ORDERED))
+
+    def test_custom_op_out_variant_affects_cache_key(self):
+        from torch._library._out_variant import register_out_variant
+
+        with (
+            torch.library._scoped_library("test_fx_cache_out", "FRAGMENT") as lib,
+            torch.library._scoped_library(
+                "test_fx_cache_out2", "FRAGMENT"
+            ) as other_lib,
+        ):
+            lib.define("mul(Tensor x, Tensor(a!) out) -> ()")
+            other_lib.define("mul(Tensor x, Tensor(a!) out) -> ()")
+            functional = torch.ops.test_fx_cache_out.mul.default
+            without = self._identity_material(functional)
+            register_out_variant(functional, torch.ops.test_fx_cache_out2.mul.default)
+            self.assertNotEqual(without, self._identity_material(functional))
+
+    def test_autograd_formula_identity_travels_with_the_formula(self):
+        from torch._library.cache_identity import op_cache_identity
+
+        def check(op, identity):
+            material = self._identity_material(op)
+            if identity is None:
+                with self.assertRaisesRegex(
+                    UnidentifiableRegistration, "autograd formula"
+                ):
+                    op_cache_identity(op, strict=True)
+            else:
+                op_cache_identity(op, strict=True)
+                self.assertIn(("autograd", identity), material)
+
+        with torch.library._scoped_library(
+            "test_fx_cache_formula_b", "FRAGMENT"
+        ) as lib:
+            lib.define("mul(Tensor x) -> Tensor")
+            torch.library.register_autograd(
+                "test_fx_cache_formula_b::mul", lambda ctx, grad: (grad,)
+            )
+            check(torch.ops.test_fx_cache_formula_b.mul.default, None)
+
+        with torch.library._scoped_library(
+            "test_fx_cache_formula_c", "FRAGMENT"
+        ) as lib:
+            lib.define("mul(Tensor x) -> Tensor")
+            torch.library.register_autograd(
+                "test_fx_cache_formula_c::mul",
+                lambda ctx, grad: (grad,),
+                cache_identity="v2",
+            )
+            check(torch.ops.test_fx_cache_formula_c.mul.default, "v2")
+
+    def test_autograd_formula_is_keyed_per_overload(self):
+        with torch.library._scoped_library(
+            "test_fx_cache_overload_formula", "FRAGMENT"
+        ) as lib:
+            lib.define("f(Tensor x) -> Tensor")
+            lib.define("f.other(Tensor x) -> Tensor")
+            torch.library.register_autograd(
+                "test_fx_cache_overload_formula::f",
+                lambda ctx, grad: (grad,),
+                lib=lib,
+                cache_identity="v1",
+            )
+            torch.library.register_autograd(
+                "test_fx_cache_overload_formula::f.other",
+                lambda ctx, grad: (grad,),
+                lib=lib,
+                cache_identity="v2",
+            )
+            packet = torch.ops.test_fx_cache_overload_formula.f
+            self.assertIn(("autograd", "v1"), self._identity_material(packet.default))
+            self.assertIn(("autograd", "v2"), self._identity_material(packet.other))
+
+    def test_custom_op_bypass_warns_once(self):
+        from torch._library.cache_identity import op_cache_identity
+
+        with torch.library._scoped_library("test_fx_cache_warn", "FRAGMENT") as lib:
+            lib.define("mul(Tensor x) -> Tensor")
+            torch.library.register_autograd(
+                "test_fx_cache_warn::mul", lambda ctx, grad: (grad,), lib=lib
+            )
+            op = torch.ops.test_fx_cache_warn.mul.default
+            with self.assertLogs(
+                "torch._library.cache_identity", level="WARNING"
+            ) as logs:
+                for _ in range(3):
+                    with self.assertRaises(UnidentifiableRegistration):
+                        op_cache_identity(op, strict=True)
+
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("cache_identity", logs.records[0].getMessage())
+
+    def test_alias_analysis_is_forgotten(self):
+        lib = torch.library.Library("test_fx_cache_forget", "FRAGMENT")  # noqa: SCOPED_LIBRARY
+        lib.define("mul(Tensor x) -> Tensor", alias_analysis="CONSERVATIVE")
+        self.assertIn(
+            ("alias_analysis", "CONSERVATIVE"),
+            self._identity_material(torch.ops.test_fx_cache_forget.mul.default),
+        )
+        lib._destroy()
+
+        with torch.library._scoped_library("test_fx_cache_forget", "FRAGMENT") as lib:
+            lib.define("mul(Tensor x) -> Tensor")
+            material = self._identity_material(
+                torch.ops.test_fx_cache_forget.mul.default
+            )
+        self.assertFalse(any(kind == "alias_analysis" for kind, _ in material))
+
+    def test_autograd_exemption_follows_the_registered_formula(self):
+        from torch.distributed._functional_collectives import all_reduce_backward
+
+        with config.patch(custom_op_cache_identity_strict=True):
+            # A formula that ships with torch is covered by torch_key() wherever
+            # it is registered from.
+            with torch.library._scoped_library(
+                "test_fx_cache_exempt", "FRAGMENT"
+            ) as lib:
+                lib.define("mul(Tensor x) -> Tensor")
+                torch.library.register_autograd(
+                    "test_fx_cache_exempt::mul", all_reduce_backward, lib=lib
+                )
+                self.assertTrue(
+                    self._identity_material(torch.ops.test_fx_cache_exempt.mul.default)
+                )
+
+            # The functional collectives register theirs from inside torch.
+            self.assertTrue(
+                self._identity_material(torch.ops._c10d_functional.all_reduce.default)
+            )
+
+    def test_op_inside_a_hop_subgraph_gets_identity(self):
+        from torch._higher_order_ops.cond import cond_op
+
+        with torch.library._scoped_library("test_fx_cache_hop", "FRAGMENT") as lib:
+            lib.define("scale(Tensor x) -> Tensor")
+            op = torch.ops.test_fx_cache_hop.scale.default
+
+            def subgraph(build):
+                graph = torch.fx.Graph()
+                x = graph.placeholder("x")
+                graph.output(build(graph, x))
+                return torch.fx.GraphModule({}, graph)
+
+            outer = torch.fx.Graph()
+            pred = outer.placeholder("pred")
+            x = outer.placeholder("x")
+            outer.output(
+                outer.call_function(
+                    cond_op,
+                    (
+                        pred,
+                        subgraph(lambda graph, v: graph.call_function(op, (v,))),
+                        subgraph(lambda graph, v: v),
+                        (x,),
+                    ),
+                )
+            )
+            gm = torch.fx.GraphModule({}, outer)
+            with FakeTensorMode():
+                details = FxGraphHashDetails(
+                    gm, [torch.empty(4), torch.empty(4)], cast(Any, {}), []
+                )
+            self.assertTrue(getattr(details, "custom_op_identity", ()))
+
+    def test_custom_op_identity_kill_switch(self):
+        with torch.library._scoped_library("test_fx_cache_switch", "FRAGMENT") as lib:
+            lib.define("mul(Tensor x) -> Tensor")
+            graph = torch.fx.Graph()
+            x = graph.placeholder("x")
+            graph.output(
+                graph.call_function(torch.ops.test_fx_cache_switch.mul.default, (x,))
+            )
+            gm = torch.fx.GraphModule({}, graph)
+            with FakeTensorMode(), config.patch(custom_op_cache_identity=False):
+                details = FxGraphHashDetails(gm, [torch.empty(4)], cast(Any, {}), [])
+            self.assertFalse(hasattr(details, "custom_op_identity"))
 
     def test_cpu_thread_count_affects_cache_key(self):
         def fn(x):
@@ -5397,6 +6338,174 @@ class TestFxGraphCacheHashing(TestCase):
 
         with self.assertRaises(BypassFxGraphCache):
             pickler.dumps(TotallyOpaque())
+
+    def test_custom_op_opaque_output_metadata_is_hashable(self):
+        class _Unpicklable:
+            def __reduce__(self):
+                raise TypeError("unpicklable")
+
+        class _OtherUnpicklable:
+            def __reduce__(self):
+                raise TypeError("unpicklable")
+
+        @torch.library.custom_op("mylib::opaque_meta_test", mutates_args=())
+        def op(x: torch.Tensor) -> torch.Tensor:
+            return x.clone()
+
+        gm = torch.fx.symbolic_trace(lambda x: torch.ops.mylib.opaque_meta_test(x))
+        call_node = next(n for n in gm.graph.nodes if n.op == "call_function")
+
+        def get_hash(val):
+            call_node.meta["val"] = val
+            return FxGraphCachePickler(gm).get_hash(FxGraphHashDetails(gm, [], {}, []))
+
+        self.assertEqual(get_hash((_Unpicklable(),)), get_hash((_Unpicklable(),)))
+        self.assertNotEqual(
+            get_hash((_Unpicklable(),)), get_hash((_OtherUnpicklable(),))
+        )
+
+    def test_custom_op_output_metadata_hashes_tensor_metadata_only(self):
+        from torch._functorch._aot_autograd.autograd_cache import (
+            AOTAutogradCachePickler,
+        )
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        class _UnpicklableAttr:
+            def __reduce__(self):
+                raise TypeError("unpicklable")
+
+        class _FakeWrappingSub(torch.Tensor):
+            @staticmethod
+            def __new__(cls, inner, tag):
+                out = torch.Tensor._make_wrapper_subclass(
+                    cls,
+                    inner.shape,
+                    strides=inner.stride(),
+                    dtype=inner.dtype,
+                    device=inner.device,
+                )
+                out.inner = inner
+                out.tag = tag
+                return out
+
+            def __tensor_flatten__(self):
+                return ["inner"], self.tag
+
+            @classmethod
+            def __tensor_unflatten__(
+                cls, inner_tensors, meta, outer_size, outer_stride
+            ):
+                return cls(inner_tensors["inner"], meta)
+
+            @classmethod
+            def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+                raise NotImplementedError
+
+        class _StableHashSub(torch.Tensor):
+            @staticmethod
+            def __new__(cls, inner, cache_key):
+                out = torch.Tensor._make_wrapper_subclass(
+                    cls,
+                    inner.shape,
+                    strides=inner.stride(),
+                    dtype=inner.dtype,
+                    device=inner.device,
+                )
+                out.inner = inner
+                out.cache_key = cache_key
+                return out
+
+            def _stable_hash_for_caching(self) -> str:
+                return f"stable:{self.cache_key}"
+
+            def __tensor_flatten__(self):
+                return ["inner"], self.cache_key
+
+            @classmethod
+            def __tensor_unflatten__(
+                cls, inner_tensors, meta, outer_size, outer_stride
+            ):
+                return cls(inner_tensors["inner"], meta)
+
+            @classmethod
+            def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+                raise NotImplementedError
+
+        class _DeviceSub(torch.Tensor):
+            @staticmethod
+            def __new__(cls, device):
+                return torch.Tensor._make_wrapper_subclass(
+                    cls, (4, 8), strides=(8, 1), dtype=torch.float32, device=device
+                )
+
+            @classmethod
+            def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+                raise NotImplementedError
+
+        @torch.library.custom_op("mylib::non_fake_meta_test", mutates_args=())
+        def op(x: torch.Tensor) -> torch.Tensor:
+            return x.clone()
+
+        gm = torch.fx.symbolic_trace(lambda x: torch.ops.mylib.non_fake_meta_test(x))
+        call_node = next(n for n in gm.graph.nodes if n.op == "call_function")
+
+        def get_hash(val, *, device_id_agnostic=False, pickler_cls=FxGraphCachePickler):
+            call_node.meta["val"] = val
+            details = FxGraphHashDetails(gm, [], {}, [])
+            if pickler_cls is FxGraphCachePickler:
+                pickler = pickler_cls(gm, device_id_agnostic=device_id_agnostic)
+            else:
+                pickler = pickler_cls(gm)
+            return pickler.get_hash(details)
+
+        for make in (
+            lambda fill: torch.full((4, 8), fill, device="meta"),
+            lambda fill: torch.full((4, 8), fill),
+            lambda fill: TwoTensor(torch.full((4, 8), fill), torch.full((4, 8), fill)),
+        ):
+            self.assertEqual(get_hash(make(0.0)), get_hash(make(1.0)))
+        self.assertNotEqual(
+            get_hash(torch.zeros(4, 8)), get_hash(torch.zeros(8, 4).t())
+        )
+
+        with FakeTensorMode():
+            fake1 = torch.empty((4, 8))
+            fake2 = torch.empty((4, 8))
+            sub1 = _FakeWrappingSub(fake1, _UnpicklableAttr())
+            sub2 = _FakeWrappingSub(fake2, _UnpicklableAttr())
+        self.assertEqual(get_hash(sub1), get_hash(sub2))
+        from torch._inductor.codecache import _TensorMetadataRef
+
+        self.assertNotIn("object at 0x", repr(_TensorMetadataRef(torch.zeros(4, 8))))
+
+        with mock.patch(
+            "torch.fx.experimental.proxy_tensor._coor_device_index_is_current",
+            side_effect=lambda d: d.type == "cuda" and d.index is not None,
+        ):
+            self.assertEqual(
+                get_hash(torch.device("cuda", 0)),
+                get_hash(torch.device("cuda", 3)),
+            )
+
+        self.assertEqual(
+            get_hash(_DeviceSub("cuda:0"), device_id_agnostic=True),
+            get_hash(_DeviceSub("cuda:1"), device_id_agnostic=True),
+        )
+
+        self.assertNotEqual(
+            get_hash(
+                _StableHashSub(torch.empty((4, 8)), "a"),
+                pickler_cls=AOTAutogradCachePickler,
+            ),
+            get_hash(
+                _StableHashSub(torch.empty((4, 8)), "b"),
+                pickler_cls=AOTAutogradCachePickler,
+            ),
+        )
+
+        aten_gm = torch.fx.symbolic_trace(lambda x: torch.ops.aten.add(x, 1))
+        details = FxGraphHashDetails(aten_gm, [], {}, [])
+        self.assertFalse(hasattr(details, "custom_op_output_metadata"))
 
 
 class TestCudaCompileCommand(TestCase):
